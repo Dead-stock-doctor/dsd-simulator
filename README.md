@@ -1,26 +1,29 @@
 # simulator
 
-Store simulator: clock, shoppers, shelf labels, replay.
+The clock, the shoppers, the shelf labels and replay.
 
 - **Owner:** A
 - **Port:** 8004
 
-## Endpoints
+| Endpoint | Notes |
+|---|---|
+| `GET /day/{day}/context` | weather, event, payday |
+| `POST /day/{day}/hour/{hour}` | shoppers buy at the label price; returns units sold. Repeating an hour changes nothing; an earlier hour answers 409 |
+| `POST /labels`, `GET /labels` | the price from the next simulated hour. New batches are labelled when the day starts |
+| `POST /replay` | what each batch would have earned that day at one discount from opening time; changes nothing |
 
-- `GET /health`
-- `GET /day/{day}/context`
-- `POST /day/{day}/hour/{hour}`
-- `POST /labels`
-- `GET /labels`
-- `POST /replay`
+The store is open 8:00 to 22:00. After hour 9 has run it is 10:00, and prices decided then apply from hour 10.
 
-Stub endpoints answer **501** `{"todo": "A"}`; request and response models come from `dsd_contracts.api` (see `docs/spec/03-http-apis.md`).
+Demand follows hidden rules in `app/rules.py`. **Do not show them to an agent or return them from the API**: learning
+them is the point. Each batch and hour has one random number drawn from `SIM_SEED`, so the same prices give the same
+sales, and a replay meets the same shoppers. Days 1 and 2 are rainy on purpose, so the demo starts with surplus milk.
 
-## Run
+## Run a day
 
 ```bash
-uv sync --all-packages            # from the repo root
-cd services/simulator
-uv run pytest
-uv run uvicorn app.main:app --reload --port 8004
+uv run python scripts/run_day.py --day 1                   # from the repo root, with the stack up
+uv run python scripts/run_day.py --day 1 --manager wait    # hold the clock while someone approves
+uv run python scripts/seed.py --reset                      # back to day 1; erases the store and the event streams
 ```
+
+`uv run pytest` needs no Redis, Postgres or inventory.
