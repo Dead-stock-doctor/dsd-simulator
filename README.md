@@ -10,7 +10,7 @@ The clock, the shoppers, the shelf labels and replay.
 | `GET /day/{day}/context` | weather, event, payday |
 | `POST /day/{day}/hour/{hour}` | shoppers buy at the label price; returns units sold. Repeating an hour changes nothing; an earlier hour answers 409 |
 | `POST /labels`, `GET /labels` | the price from the next simulated hour. New batches are labelled when the day starts |
-| `POST /replay` | what each batch would have earned that day at one discount from opening time; changes nothing |
+| `POST /replay` | what each batch would have earned that day at one discount from opening time, or from `from_hour` on after the real sales before it; changes nothing |
 
 The store is open 8:00 to 22:00. After hour 9 has run it is 10:00, and prices decided then apply from hour 10.
 

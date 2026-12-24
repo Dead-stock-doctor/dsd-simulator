@@ -12,8 +12,8 @@ async def run_day(api, day=1, hours=range(OPEN_HOUR, CLOSE_HOUR)):
         assert r.status_code == 200, r.text
 
 
-async def replay(api, discount, day=1, batch="B-MILK-001"):
-    r = await api.post("/replay", json={"sim_day": day, "actions": [{"batch_id": batch, "discount": discount}]})
+async def replay(api, discount, day=1, batch="B-MILK-001", **more):
+    r = await api.post("/replay", json={"sim_day": day, "actions": [{"batch_id": batch, "discount": discount, **more}]})
     assert r.status_code == 200, r.text
     return r.json()["batches"][0]["recovery"]
 
@@ -51,6 +51,36 @@ async def test_replay_with_a_better_price_beats_the_real_day(api, inventory):
     assert await replay(api, best) == by_arm[best]  # replay leaves no trace
 
 
+async def test_replay_from_the_decision_hour_keeps_the_real_morning(api, inventory):
+    await run_day(api, hours=range(8, 12))
+    await api.post("/labels", json={"batch_id": "B-MILK-001", "price": 54})
+    await run_day(api, hours=range(12, 15))
+    await api.post("/labels", json={"batch_id": "B-MILK-001", "price": 36})
+    await run_day(api, hours=range(15, 22))
+    actual = revenue(inventory.sales)
+    assert await replay(api, 0.4, from_hour=15) == actual  # the choice really made gives the real day
+    morning = [s for s in inventory.sales if s["batch_id"] == "B-MILK-001" and s["sim_hour"] < 15]
+    left = 62 - sum(s["units"] for s in morning)
+    for arm in ARMS:
+        late = await replay(api, arm, from_hour=15) - revenue(morning)
+        assert 0 <= late <= left * 60 * (1 - arm) + 0.01
+    assert await replay(api, 0.4, from_hour=8) == await replay(api, 0.4) != actual
+    assert await replay(api, 0.4, from_hour=None) == await replay(api, 0.4)
+
+
+async def test_replay_from_an_hour_it_cannot_answer(api):
+    await run_day(api, hours=range(8, 12))
+    body = {"sim_day": 1, "actions": [{"batch_id": "B-MILK-001", "discount": 0.2, "from_hour": 12}]}
+    for hour in (7, 12, 40):
+        body["actions"][0]["from_hour"] = hour
+        assert (await api.post("/replay", json=body)).status_code == 422
+    body["actions"][0]["from_hour"] = 11
+    assert (await api.post("/replay", json=body)).status_code == 200
+    async with store.Session.begin() as s:  # a day simulated by an older version
+        await s.execute(store.ShelfSale.__table__.delete())
+    assert (await api.post("/replay", json=body)).status_code == 409
+
+
 async def test_labels_are_the_price_shoppers_pay(api, inventory):
     await run_day(api, hours=[8])
     labels = {x["batch_id"]: x for x in (await api.get("/labels")).json()}
@@ -78,6 +108,27 @@ async def test_an_hour_can_be_repeated_after_inventory_was_down(api, inventory, 
     inventory.down = False
     assert (await api.post("/day/1/hour/8")).status_code == 200
     assert await redis.xlen(clock.TICK_STREAM) == 1
+
+
+async def test_an_hour_that_failed_half_way_sells_the_same_when_repeated(api, inventory):
+    """Low stock: working the sales out again would find fewer units left and count too few."""
+    inventory.units = {"B-MILK-001": 2, "B-BREAD-001": 2}
+    inventory.price = {"B-MILK-001": 20, "B-BREAD-001": 15}  # cheap: both sell out in the hour
+    inventory.fail_after = 1
+    assert (await api.post("/day/1/hour/9")).status_code == 503
+    assert len(inventory.sales) == 1
+    inventory.fail_after = None
+    sold = (await api.post("/day/1/hour/9")).json()["sales"]
+    assert len(inventory.sales) == 2 and sold == sum(s["units"] for s in inventory.sales)
+
+
+async def test_a_refused_sale_is_not_real_revenue(api, inventory):
+    inventory.refuse = {"B-MILK-001"}
+    await run_day(api, hours=range(8, 10))
+    inventory.refuse = set()
+    await run_day(api, hours=[10])
+    # bread sold in hours 8 and 9, so the hours count as recorded; milk earned nothing in them
+    assert await replay(api, 0, from_hour=10) == revenue(inventory.sales)
 
 
 async def test_a_new_day_relabels_the_shelf(api):

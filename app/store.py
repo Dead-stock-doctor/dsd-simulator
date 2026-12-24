@@ -1,4 +1,5 @@
-"""Tables of the `simulator` schema: shelf labels, the hours already simulated and each day's opening stock."""
+"""Tables of the `simulator` schema: shelf labels, the hours already simulated, their sales and each day's
+opening stock."""
 from sqlalchemy import text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -28,6 +29,15 @@ class HourRun(Base):
     at_hour: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     sim_day: Mapped[int] = mapped_column(index=True)
     sales: Mapped[int]
+
+
+class ShelfSale(Base):
+    """What a batch sells in an hour, written before it is posted: a repeated hour posts exactly the same sales."""
+    __tablename__ = "shelf_sale"
+    at_hour: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    batch_id: Mapped[str] = mapped_column(primary_key=True)
+    units: Mapped[int]
+    price: Mapped[float]
 
 
 class OpeningStock(Base):
