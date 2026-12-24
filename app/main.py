@@ -8,21 +8,27 @@ from fastapi import FastAPI, HTTPException, Path, Request
 from pydantic import TypeAdapter
 from sqlalchemy import delete, select
 
-from dsd_common import clock
+from dsd_common import bus, clock
 from dsd_common.clock import OPEN_HOUR, SimNow
 from dsd_common.log import bind_run_id, get_logger
 from dsd_common.redis_client import close_redis, init_redis
-from dsd_contracts import SIM_EPOCH, DayContext, sim_time
+from dsd_contracts import SIM_EPOCH, B2BReplyReceived, DayContext, make_event, sim_time
 from dsd_contracts import api as A
 
-from . import rules, store
+from . import channels, rules, store
 from .settings import settings
-from .store import HourRun, OpeningStock, Session, ShelfLabel, ShelfSale
+from .store import CafeAnswer, HourRun, OfferSale, OpeningStock, Session, ShelfLabel, ShelfSale
 
 SERVICE = "simulator"
 log = get_logger(SERVICE, settings.log_level)
-inventory = httpx.AsyncClient(base_url=settings.inventory_url, timeout=15)
+# Uvicorn closes an idle connection after 5 s; httpx kept them 5 s too, so a request after a pause of about 5 s
+# could go out on a connection the server was closing ("server disconnected"): the 503s. Expire them sooner.
+inventory = httpx.AsyncClient(base_url=settings.inventory_url, timeout=15,
+                              limits=httpx.Limits(keepalive_expiry=2.0))
+_RETRY_ONCE = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError)
 _BATCHES = TypeAdapter(list[A.BatchRecord])
+_PROPOSALS = TypeAdapter(list[A.ProposalView])
+_LIVE = {"auto", "approved", "overridden"}
 _hour_lock = asyncio.Lock()  # one hour at a time
 _label_lock = asyncio.Lock()
 
@@ -78,6 +84,28 @@ async def _open_day(day: int, batches: list[A.BatchRecord]) -> None:
                   for b in batches if b.batch_id not in labelled)
 
 
+async def _inv(method: str, url: str, **kw) -> httpx.Response:
+    """One call to inventory, tried again once if the connection broke before an answer. Every call here is safe to
+    repeat: shelf sales are one per batch and hour, other sales carry an Idempotency-Key, the rest only read."""
+    try:
+        return await inventory.request(method, url, **kw)
+    except _RETRY_ONCE as e:
+        log.info("inventory connection broke (%s); trying once more", type(e).__name__)
+        return await inventory.request(method, url, **kw)
+
+
+@app.get("/loyalty/segments")
+async def loyalty_segments() -> dict:
+    """Loyalty-app members by segment: how many are reachable today, how many redeem a relevant offer, what they buy."""
+    return channels.SEGMENTS
+
+
+@app.get("/partners")
+async def partners() -> dict:
+    """Cafés and kitchens that buy in bulk, the categories they buy and at most how many units a day."""
+    return channels.PARTNERS
+
+
 @app.post("/day/{day}/hour/{hour}", response_model=A.HourResult)
 async def run_hour(day: Day, hour: Hour):
     """Simulate one hour of shoppers at the prices on the shelf and post the sales to inventory.
@@ -97,6 +125,7 @@ async def run_hour(day: Day, hour: Hour):
         await clock.set_now(now)  # inventory puts today's deliveries on sale
         try:
             sold = await _sell(now)
+            await _sell_offers(now)
         except httpx.HTTPError as e:
             log.warning("inventory failed: %r", e)
             raise HTTPException(503, "inventory is unavailable; repeat this hour") from e
@@ -112,7 +141,7 @@ async def _sell(now: SimNow) -> int:
     for x in await _planned_sales(now):
         sale = A.SaleIn(batch_id=x.batch_id, units=x.units, price=x.price, channel="shelf", sim_day=now.day,
                         sim_hour=now.hour)
-        r = await inventory.post("/sales", json=sale.model_dump())
+        r = await _inv("POST", "/sales", json=sale.model_dump())
         if r.status_code == 409:  # another channel took the last units a moment ago
             log.info("sale refused", extra={"batch_id": x.batch_id, "units": x.units})
             async with Session.begin() as s:
@@ -131,9 +160,7 @@ async def _planned_sales(now: SimNow) -> list[ShelfSale]:
                                       .order_by(ShelfSale.batch_id)))
     if stored:
         return stored
-    r = await inventory.get("/batches")
-    r.raise_for_status()
-    batches = [b for b in _BATCHES.validate_json(r.content) if b.status == "active"]
+    batches = await _active_batches()
     if now.hour in rules.HOURS:
         await _open_day(now.day, batches)
     async with Session() as s:
@@ -149,6 +176,92 @@ async def _planned_sales(now: SimNow) -> list[ShelfSale]:
     async with Session.begin() as s:
         s.add_all(sales)
     return sales
+
+
+async def _active_batches() -> list[A.BatchRecord]:
+    r = await _inv("GET", "/batches")
+    r.raise_for_status()
+    return [b for b in _BATCHES.validate_json(r.content) if b.status == "active"]
+
+
+async def _sell_offers(now: SimNow) -> int:
+    """Members redeem today's private offers and cafés answer today's bulk deals, from the hour after each was made.
+
+    The plan is stored before anything is posted, so a repeated hour posts the same sales (each with an
+    Idempotency-Key) and a café answers a deal only once. A café that turns a deal down sends a counter-offer as
+    b2b.reply.received.
+    """
+    if now.hour not in rules.HOURS:
+        return 0
+    async with Session() as s:
+        planned = list(await s.scalars(select(OfferSale).where(OfferSale.at_hour == now.index)))
+        answered = set(await s.scalars(select(CafeAnswer.proposal_id)))
+    replies: list[tuple[str, B2BReplyReceived]] = []
+    if not planned:
+        r = await _inv("GET", "/proposals")
+        r.raise_for_status()
+        live = [p for p in _PROPOSALS.validate_json(r.content)
+                if p.action in ("offer", "b2b_deal") and p.status in _LIVE and p.price
+                and p.sim_day == now.day and p.sim_hour < now.hour]
+        if not live:
+            return 0
+        left = {b.batch_id: b for b in await _active_batches()}
+        units = {k: b.units for k, b in left.items()}
+        answers = []
+        for p in sorted(live, key=lambda x: (x.sim_hour, x.proposal_id)):
+            b = left.get(p.batch_id)
+            if b is None or units[p.batch_id] <= 0:
+                continue
+            if p.action == "offer":
+                n = min(units[p.batch_id], channels.redemptions(
+                    settings.sim_seed, proposal_id=p.proposal_id, segment=channels.segment_of(p.rationale, b.category),
+                    category=b.category, list_price=b.list_price, price=p.price, day=now.day, hour=now.hour,
+                    from_hour=p.sim_hour + 1))
+                if n:
+                    planned.append(OfferSale(at_hour=now.index, proposal_id=p.proposal_id, batch_id=p.batch_id,
+                                             channel="offer", units=n, price=p.price))
+                    units[p.batch_id] -= n
+                continue
+            if p.proposal_id in answered:
+                continue
+            partner = channels.partner_of(p.rationale, b.category)
+            if partner is None:
+                answers.append(CafeAnswer(proposal_id=p.proposal_id, at_hour=now.index, accepted=False))
+                continue
+            walk = channels.walk_away_price(settings.sim_seed, partner=partner, day=now.day, list_price=b.list_price)
+            qty = min(units[p.batch_id], channels.PARTNERS[partner]["max_qty"])
+            accepted = p.price <= walk
+            answers.append(CafeAnswer(proposal_id=p.proposal_id, at_hour=now.index, accepted=accepted))
+            if accepted:
+                planned.append(OfferSale(at_hour=now.index, proposal_id=p.proposal_id, batch_id=p.batch_id,
+                                         channel="b2b", units=qty, price=p.price))
+                units[p.batch_id] -= qty
+            else:
+                replies.append((p.proposal_id, B2BReplyReceived(
+                    thread_id=f"{partner}:{p.batch_id}", batch_id=p.batch_id, verdict="clean",
+                    text=channels.counter_text(partner, p.price, walk, qty))))
+        async with Session.begin() as s:
+            s.add_all(planned + answers)
+    sold = 0
+    for x in planned:
+        sale = A.SaleIn(batch_id=x.batch_id, units=x.units, price=x.price, channel=x.channel, sim_day=now.day,
+                        sim_hour=now.hour)
+        r = await _inv("POST", "/sales", json=sale.model_dump(),
+                       headers={"Idempotency-Key": f"{x.proposal_id}:{x.at_hour}"})
+        if r.status_code == 409:
+            log.info("offer sale refused", extra={"batch_id": x.batch_id, "units": x.units})
+            async with Session.begin() as s:
+                await s.execute(delete(OfferSale).where(OfferSale.at_hour == x.at_hour,
+                                                        OfferSale.proposal_id == x.proposal_id))
+            continue
+        r.raise_for_status()
+        sold += x.units
+    for proposal_id, reply in replies:
+        await bus.publish_once(make_event("b2b.reply.received", reply, f"cafe-reply:{proposal_id}"))
+    if sold or replies:
+        log.info("offers and deals", extra={"sim_day": now.day, "sim_hour": now.hour, "units_sold": sold,
+                                            "counter_offers": len(replies)})
+    return sold
 
 
 def _label(x: ShelfLabel) -> A.Label:
@@ -188,6 +301,8 @@ async def replay(body: A.ReplayRequest):
                  await s.scalars(select(OpeningStock).where(OpeningStock.sim_day == body.sim_day))}
         first = SimNow(body.sim_day, 0).index
         real = list(await s.scalars(select(ShelfSale).where(ShelfSale.at_hour >= first, ShelfSale.at_hour < first + 24)))
+        other = list(await s.scalars(select(OfferSale).where(OfferSale.at_hour >= first,
+                                                              OfferSale.at_hour < first + 24)))
     if not runs:
         raise HTTPException(404, f"day {body.sim_day} has not been simulated")
     if unknown := sorted({a.batch_id for a in body.actions} - set(stock)):
@@ -204,19 +319,26 @@ async def replay(body: A.ReplayRequest):
     return A.ReplayResponse(batches=[
         A.ReplayBatch(batch_id=a.batch_id, recovery=_recovery(
             stock[a.batch_id], body.sim_day, list(runs), a.discount, a.from_hour,
-            [x for x in real if x.batch_id == a.batch_id]))
+            [x for x in real if x.batch_id == a.batch_id], [x for x in other if x.batch_id == a.batch_id]))
         for a in body.actions])
 
 
 def _recovery(b: OpeningStock, day: int, hours: list[int], discount: float, from_hour: int | None,
-              real: list[ShelfSale]) -> float:
+              real: list[ShelfSale], other: list[OfferSale] = ()) -> float:
+    """Revenue from every channel (D46). Offer and bulk-deal sales stay as they really were, in their hours (they
+    sell first in an hour, if units are left); only the shelf price changes."""
     price, units, earned = round(b.list_price * (1 - discount), 2), b.units, 0.0
     if from_hour is not None:
-        before = [x for x in real if x.at_hour < SimNow(day, from_hour).index]
+        cut = SimNow(day, from_hour).index
+        before = [x for x in real if x.at_hour < cut] + [x for x in other if x.at_hour < cut]
         units -= sum(x.units for x in before)
         earned = sum(x.units * x.price for x in before)
         hours = [h for h in hours if h >= from_hour]
     for h in hours:
+        for x in (x for x in other if x.at_hour == SimNow(day, h).index):
+            n = min(units, x.units)
+            units -= n
+            earned += n * x.price
         left = b.expires_at_hour - SimNow(day, h).index
         sold = min(units, rules.demand(
             settings.sim_seed, batch_id=b.batch_id, day=day, hour=h, sku=b.sku, category=b.category,

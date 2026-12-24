@@ -1,5 +1,5 @@
-"""Tables of the `simulator` schema: shelf labels, the hours already simulated, their sales and each day's
-opening stock."""
+"""Tables of the `simulator` schema: shelf labels, the hours already simulated, their sales (shelf, offers and
+bulk deals), cafés' answers and each day's opening stock."""
 from sqlalchemy import text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -38,6 +38,25 @@ class ShelfSale(Base):
     batch_id: Mapped[str] = mapped_column(primary_key=True)
     units: Mapped[int]
     price: Mapped[float]
+
+
+class OfferSale(Base):
+    """Units sold through a private offer or a bulk deal in an hour, written before it is posted (like ShelfSale)."""
+    __tablename__ = "offer_sale"
+    at_hour: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    proposal_id: Mapped[str] = mapped_column(primary_key=True)
+    batch_id: Mapped[str] = mapped_column(index=True)
+    channel: Mapped[str]  # offer or b2b
+    units: Mapped[int]
+    price: Mapped[float]
+
+
+class CafeAnswer(Base):
+    """A café's one answer to a bulk deal: accepted (it bought) or a counter-offer sent as b2b.reply.received."""
+    __tablename__ = "cafe_answer"
+    proposal_id: Mapped[str] = mapped_column(primary_key=True)
+    at_hour: Mapped[int]
+    accepted: Mapped[bool]
 
 
 class OpeningStock(Base):
