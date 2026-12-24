@@ -22,14 +22,25 @@ class FakeInventory:
     def __init__(self):
         self.units, self.price, self.sales, self.down = {}, {}, [], False
         self.fail_after, self.refuse = None, set()  # sales accepted before it breaks; batches answered 409
+        self.proposals, self.keys, self.break_once = [], set(), False  # offer/deal proposals; Idempotency-Keys seen
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("down")
         now = await clock.get_now()
+        if self.break_once and request.method == "POST":
+            self.break_once = False
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if request.method == "GET" and request.url.path == "/proposals":
+            return httpx.Response(200, json=self.proposals)
         if request.method == "GET":
             return httpx.Response(200, json=[b for d in range(1, now.day + 1) for b in self.batches(d, now)])
         sale = json.loads(request.content)
+        if sale["channel"] != "shelf":  # like the real one: a repeated Idempotency-Key changes nothing
+            key = request.headers.get("Idempotency-Key")
+            if key in self.keys:
+                return httpx.Response(201, json={"ok": True})
+            self.keys.add(key)
         if sale["batch_id"] in self.refuse:
             return httpx.Response(409, json={"detail": "sold out"})
         if sale in self.sales:  # like the real one: a repeated shelf sale changes nothing
