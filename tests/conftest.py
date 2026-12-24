@@ -21,6 +21,7 @@ class FakeInventory:
 
     def __init__(self):
         self.units, self.price, self.sales, self.down = {}, {}, [], False
+        self.fail_after, self.refuse = None, set()  # sales accepted before it breaks; batches answered 409
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -29,6 +30,12 @@ class FakeInventory:
         if request.method == "GET":
             return httpx.Response(200, json=[b for d in range(1, now.day + 1) for b in self.batches(d, now)])
         sale = json.loads(request.content)
+        if sale["batch_id"] in self.refuse:
+            return httpx.Response(409, json={"detail": "sold out"})
+        if sale in self.sales:  # like the real one: a repeated shelf sale changes nothing
+            return httpx.Response(201, json={"ok": True})
+        if self.fail_after is not None and len(self.sales) >= self.fail_after:
+            return httpx.Response(503)
         self.sales.append(sale)
         self.units[sale["batch_id"]] -= sale["units"]
         assert self.units[sale["batch_id"]] >= 0

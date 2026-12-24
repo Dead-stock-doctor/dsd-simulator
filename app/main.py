@@ -17,7 +17,7 @@ from dsd_contracts import api as A
 
 from . import rules, store
 from .settings import settings
-from .store import HourRun, OpeningStock, Session, ShelfLabel
+from .store import HourRun, OpeningStock, Session, ShelfLabel, ShelfSale
 
 SERVICE = "simulator"
 log = get_logger(SERVICE, settings.log_level)
@@ -108,6 +108,29 @@ async def run_hour(day: Day, hour: Hour):
 
 
 async def _sell(now: SimNow) -> int:
+    sold = 0
+    for x in await _planned_sales(now):
+        sale = A.SaleIn(batch_id=x.batch_id, units=x.units, price=x.price, channel="shelf", sim_day=now.day,
+                        sim_hour=now.hour)
+        r = await inventory.post("/sales", json=sale.model_dump())
+        if r.status_code == 409:  # another channel took the last units a moment ago
+            log.info("sale refused", extra={"batch_id": x.batch_id, "units": x.units})
+            async with Session.begin() as s:
+                await s.execute(delete(ShelfSale).where(ShelfSale.at_hour == now.index,
+                                                        ShelfSale.batch_id == x.batch_id))
+            continue
+        r.raise_for_status()
+        sold += x.units
+    return sold
+
+
+async def _planned_sales(now: SimNow) -> list[ShelfSale]:
+    """This hour's sales. An hour that failed half-way finds them stored: the stock has moved since."""
+    async with Session() as s:
+        stored = list(await s.scalars(select(ShelfSale).where(ShelfSale.at_hour == now.index)
+                                      .order_by(ShelfSale.batch_id)))
+    if stored:
+        return stored
     r = await inventory.get("/batches")
     r.raise_for_status()
     batches = [b for b in _BATCHES.validate_json(r.content) if b.status == "active"]
@@ -115,23 +138,17 @@ async def _sell(now: SimNow) -> int:
         await _open_day(now.day, batches)
     async with Session() as s:
         labels = {x.batch_id: x.price for x in await s.scalars(select(ShelfLabel))}
-    sold = 0
+    sales = []
     for b in batches:
         price = labels.get(b.batch_id, b.price)
         units = min(b.units, rules.demand(
             settings.sim_seed, batch_id=b.batch_id, day=now.day, hour=now.hour, sku=b.sku, category=b.category,
             list_price=b.list_price, price=price, hours_to_expiry=b.hours_to_expiry))
-        if not units:
-            continue
-        sale = A.SaleIn(batch_id=b.batch_id, units=units, price=price, channel="shelf", sim_day=now.day,
-                        sim_hour=now.hour)
-        r = await inventory.post("/sales", json=sale.model_dump())
-        if r.status_code == 409:  # another channel took the last units a moment ago
-            log.info("sale refused", extra={"batch_id": b.batch_id, "units": units})
-            continue
-        r.raise_for_status()
-        sold += units
-    return sold
+        if units:
+            sales.append(ShelfSale(at_hour=now.index, batch_id=b.batch_id, units=units, price=price))
+    async with Session.begin() as s:
+        s.add_all(sales)
+    return sales
 
 
 def _label(x: ShelfLabel) -> A.Label:
@@ -159,30 +176,51 @@ async def list_labels():
 
 @app.post("/replay", response_model=A.ReplayResponse)
 async def replay(body: A.ReplayRequest):
-    """Rupees each batch would have earned that day at one discount from opening time, with the same shoppers.
+    """Rupees each batch would have earned that day at one discount, with the same shoppers.
 
-    Covers exactly the hours that were simulated, and changes nothing in the store.
+    The discount applies from opening time or, with `from_hour`, from that hour on: before it, the units and prices are
+    the real ones. Covers exactly the hours that were simulated, and changes nothing in the store.
     """
     async with Session() as s:
-        hours = sorted(h % 24 for h in await s.scalars(select(HourRun.at_hour).where(HourRun.sim_day == body.sim_day)))
+        runs = {r.at_hour % 24: r.sales for r in
+                await s.scalars(select(HourRun).where(HourRun.sim_day == body.sim_day).order_by(HourRun.at_hour))}
         stock = {x.batch_id: x for x in
                  await s.scalars(select(OpeningStock).where(OpeningStock.sim_day == body.sim_day))}
-    if not hours:
+        first = SimNow(body.sim_day, 0).index
+        real = list(await s.scalars(select(ShelfSale).where(ShelfSale.at_hour >= first, ShelfSale.at_hour < first + 24)))
+    if not runs:
         raise HTTPException(404, f"day {body.sim_day} has not been simulated")
     if unknown := sorted({a.batch_id for a in body.actions} - set(stock)):
         raise HTTPException(404, f"not on sale on day {body.sim_day}: {', '.join(unknown)}")
     if any(not 0 <= a.discount < 1 for a in body.actions):
         raise HTTPException(422, "discount is a fraction from 0 up to, not including, 1")
+    starts = {a.from_hour for a in body.actions if a.from_hour is not None}
+    if missing := sorted(starts - set(runs)):
+        raise HTTPException(422, f"from_hour was not simulated on day {body.sim_day}: {', '.join(map(str, missing))}")
+    recorded = {x.at_hour % 24 for x in real}
+    if any(sales and h not in recorded for h, sales in runs.items() if starts and h < max(starts)):
+        raise HTTPException(409, f"day {body.sim_day} was simulated before sales per batch were recorded; "
+                                 "replay it without from_hour")
     return A.ReplayResponse(batches=[
-        A.ReplayBatch(batch_id=a.batch_id, recovery=_recovery(stock[a.batch_id], body.sim_day, hours, a.discount))
+        A.ReplayBatch(batch_id=a.batch_id, recovery=_recovery(
+            stock[a.batch_id], body.sim_day, list(runs), a.discount, a.from_hour,
+            [x for x in real if x.batch_id == a.batch_id]))
         for a in body.actions])
 
 
-def _recovery(b: OpeningStock, day: int, hours: list[int], discount: float) -> float:
-    price, units = round(b.list_price * (1 - discount), 2), b.units
+def _recovery(b: OpeningStock, day: int, hours: list[int], discount: float, from_hour: int | None,
+              real: list[ShelfSale]) -> float:
+    price, units, earned = round(b.list_price * (1 - discount), 2), b.units, 0.0
+    if from_hour is not None:
+        before = [x for x in real if x.at_hour < SimNow(day, from_hour).index]
+        units -= sum(x.units for x in before)
+        earned = sum(x.units * x.price for x in before)
+        hours = [h for h in hours if h >= from_hour]
     for h in hours:
         left = b.expires_at_hour - SimNow(day, h).index
-        units -= min(units, rules.demand(
+        sold = min(units, rules.demand(
             settings.sim_seed, batch_id=b.batch_id, day=day, hour=h, sku=b.sku, category=b.category,
             list_price=b.list_price, price=price, hours_to_expiry=left))
-    return round((b.units - units) * price, 2)
+        units -= sold
+        earned += sold * price
+    return round(earned, 2)
