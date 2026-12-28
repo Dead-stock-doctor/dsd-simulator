@@ -16,8 +16,14 @@ The clock, the shoppers, the shelf labels and replay.
 The store is open 8:00 to 22:00. After hour 9 has run it is 10:00, and prices decided then apply from hour 10.
 
 Demand follows hidden rules in `app/rules.py`. **Do not show them to an agent or return them from the API**: learning
-them is the point. Each batch and hour has one random number drawn from `SIM_SEED`, so the same prices give the same
-sales, and a replay meets the same shoppers. Days 1 and 2 are rainy on purpose, so the demo starts with surplus milk.
+them is the point. Luck is drawn from `SIM_SEED` per batch, day and hour, never from the price, so the same prices
+give the same sales, and a replay meets the same shoppers. Days 1 and 2 are always rainy; milk is overstocked every day,
+so the demo starts with surplus milk.
+
+The shoppers order online. Their hours, weekdays, price sensitivity and luck follow real orders in
+[FreshRetailNet-50K](https://huggingface.co/datasets/Dingdong-Inc/FreshRetailNet-50K) (Dingdong-Inc, CC BY 4.0); see
+D47. The dataset is not needed to run anything. After a change to the rules, reset the store: replaying a day that was
+simulated under the old rules would meet different shoppers.
 
 ## Run a day
 
