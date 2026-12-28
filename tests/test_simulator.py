@@ -45,9 +45,10 @@ async def test_replay_with_a_better_price_beats_the_real_day(api, inventory):
     await run_day(api)
     actual = revenue(inventory.sales)
     assert await replay(api, 0) == actual  # the same price is the same day
+    assert actual < 62 * 60 * 0.75  # the demo starts with surplus milk
     by_arm = {a: await replay(api, a) for a in ARMS}
     best = max(ARMS, key=by_arm.get)
-    assert best >= 0.3 and by_arm[best] > actual * 1.1
+    assert best >= 0.2 and by_arm[best] > actual * 1.05
     assert await replay(api, best) == by_arm[best]  # replay leaves no trace
 
 
@@ -166,7 +167,7 @@ def test_a_lower_price_never_sells_less(hour):
 
 
 def test_the_best_discount_depends_on_the_day():
-    """Otherwise there would be nothing to learn: rain needs a deeper cut than a clear day."""
+    """Otherwise there would be nothing to learn: a quiet Thursday needs a deeper cut than a busy Sunday."""
     def best(day):
         def recovery(arm):
             price = 60 * (1 - arm)
@@ -175,8 +176,45 @@ def test_the_best_discount_depends_on_the_day():
             return min(62, wanted) * price
         return max(ARMS, key=recovery)
 
-    clear = next(d for d in range(3, 60) if rules.day_facts(42, d) == ("clear", None, False))
-    assert best(1) > best(clear) > 0
+    def clear(weekday):
+        return next(d for d in range(3, 200)
+                    if (d - 1) % 7 == weekday and rules.day_facts(42, d) == ("clear", None, False))
+
+    assert best(clear(3)) > best(clear(6)) > 0
+
+
+def expected(day, hour=10, sku="MILK-1L", category="dairy", price=60):
+    return rules.expected_demand(42, sku=sku, category=category, list_price=60, price=price, day=day, hour=hour,
+                                 hours_to_expiry=48)
+
+
+def test_shoppers_order_like_real_online_shoppers(monkeypatch):
+    """The effects agreed in D47."""
+    facts = {"weather": "clear", "event": None}
+    monkeypatch.setattr(rules, "day_facts", lambda seed, day: (facts["weather"], facts["event"], False))
+    week = [sum(expected(d, h) for h in rules.HOURS) for d in range(1, 8)]
+    assert sum(week) / 7 == pytest.approx(40)  # weekdays move orders around, they do not add any
+    assert max(week) == week[6] and min(week) == week[3]
+    evening = sum(expected(1, h) for h in range(18, 22)) / week[0]
+    assert evening == pytest.approx(0.18, abs=0.01)
+    for category in rules.ELASTICITY:
+        plain = expected(1, category=category)
+        facts["weather"] = "rain"
+        assert expected(1, category=category) == pytest.approx(plain * 1.1)
+        facts.update(weather="clear", event="festival")
+        assert expected(1, category=category) == pytest.approx(plain * 1.2)
+        facts["event"] = None
+
+
+def test_luck_averages_out_and_swings_like_real_sales(monkeypatch):
+    monkeypatch.setattr(rules, "day_facts", lambda seed, day: ("clear", None, False))
+    monkeypatch.setattr(rules, "WEEKDAY", (1,) * 7)
+    days = [sum(rules.demand(42, batch_id=f"B{i}", day=3, hour=h, sku="CURD-400", category="dairy", list_price=50,
+                             price=50, hours_to_expiry=48) for h in rules.HOURS) for i in range(3000)]
+    mean = sum(days) / len(days)
+    swing = (sum((d - mean) ** 2 for d in days) / len(days)) ** 0.5 / mean
+    assert mean == pytest.approx(20, rel=0.03)
+    assert 0.34 < swing < 0.44  # Poisson alone gives 0.22
 
 
 def test_the_rules_are_not_in_the_api_schema():
