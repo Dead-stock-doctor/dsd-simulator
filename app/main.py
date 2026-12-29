@@ -11,6 +11,7 @@ from sqlalchemy import delete, select
 from dsd_common import bus, clock
 from dsd_common.clock import OPEN_HOUR, SimNow
 from dsd_common.log import bind_run_id, get_logger
+from dsd_common.metrics import instrument
 from dsd_common.redis_client import close_redis, init_redis
 from dsd_contracts import SIM_EPOCH, B2BReplyReceived, DayContext, make_event, sim_time
 from dsd_contracts import api as A
@@ -47,6 +48,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=SERVICE, description="The clock, the shoppers, the shelf labels and replay", lifespan=lifespan)
+instrument(app)
 
 
 @app.middleware("http")
