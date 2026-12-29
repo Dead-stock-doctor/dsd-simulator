@@ -94,14 +94,14 @@ async def _inv(method: str, url: str, **kw) -> httpx.Response:
         return await inventory.request(method, url, **kw)
 
 
-@app.get("/loyalty/segments")
-async def loyalty_segments() -> dict:
+@app.get("/loyalty/segments", response_model=A.LoyaltySegments)
+async def loyalty_segments():
     """Loyalty-app members by segment: how many are reachable today, how many redeem a relevant offer, what they buy."""
     return channels.SEGMENTS
 
 
-@app.get("/partners")
-async def partners() -> dict:
+@app.get("/partners", response_model=A.Partners)
+async def partners():
     """Cafés and kitchens that buy in bulk, the categories they buy and at most how many units a day."""
     return channels.PARTNERS
 

@@ -90,6 +90,12 @@ async def test_segments_and_partners_are_public(api):
     assert (await api.get("/partners")).json()["bakery_crumbs"]["buys"] == ["dairy"]
 
 
+async def test_segments_and_partners_keep_their_shape(api):
+    """D51: the contract models do not change the JSON the loyalty and B2B agents read."""
+    assert (await api.get("/loyalty/segments")).json() == channels.SEGMENTS
+    assert (await api.get("/partners")).json() == channels.PARTNERS
+
+
 def test_who_an_offer_or_deal_is_for():
     assert channels.segment_of("[students] x", "bakery") == "students"
     assert channels.segment_of("no tag", "dairy") == "young_families"        # most expected redemptions
