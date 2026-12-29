@@ -69,6 +69,19 @@ async def test_cafe_counters_a_deal_above_its_price_once(api, inventory, redis):
     assert "cafe_brewhouse:B-MILK-001" in body and "Brewhouse" in body and f"Rs {walk:.0f}" in body
 
 
+async def test_offers_and_a_deal_on_one_batch_never_sell_more_than_it_has(api, inventory):
+    """Every channel draws on the batch's one stock: the café's deal, two offers and the shelf together never sell
+    more than the 62 units the milk batch has (the fake inventory also asserts that units never go negative)."""
+    walk = channels.walk_away_price(settings.sim_seed, partner="cafe_brewhouse", day=1, list_price=60)
+    inventory.proposals = [proposal("Z1", "b2b_deal", walk, 9, "Brewhouse Café (cafe_brewhouse), 60 units"),
+                           proposal("P1", "offer", 20.0, 9, "[young_families] x"),
+                           proposal("P2", "offer", 20.0, 9, "[fitness] x")]
+    await run_day(api)
+    milk = [s for s in inventory.sales if s["batch_id"] == "B-MILK-001"]
+    assert {s["channel"] for s in milk} >= {"b2b", "offer"}
+    assert sum(s["units"] for s in milk) <= 62 and inventory.units["B-MILK-001"] >= 0
+
+
 async def test_replay_keeps_offer_and_deal_sales_as_they_were(api, inventory):
     walk = channels.walk_away_price(settings.sim_seed, partner="cafe_brewhouse", day=1, list_price=60)
     inventory.proposals = [proposal("P1", "offer", 45.0, 9, "[fitness] x"),
