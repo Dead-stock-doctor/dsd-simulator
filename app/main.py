@@ -325,11 +325,116 @@ async def replay(body: A.ReplayRequest):
         for a in body.actions])
 
 
+@app.post("/scenario", response_model=A.ScenarioResponse)
+async def scenario(body: A.ScenarioRequest):
+    """What-if (D67): units sold, revenue, units left, wasted and carried over for each batch at a price or a loyalty
+    offer, with the same shoppers, beside what really happened. Read-only like /replay, and like it covers exactly the
+    hours that were simulated. A category means every batch of it on sale that day. channel "offer": a loyalty offer
+    at that discount, which members redeem from `from_hour` on (from opening without it) by the offer model in
+    channels.py, sent to the segment that redeems most for the category; the shelf keeps its real prices.
+    """
+    async with Session() as s:
+        runs = {r.at_hour % 24: r.sales for r in
+                await s.scalars(select(HourRun).where(HourRun.sim_day == body.sim_day).order_by(HourRun.at_hour))}
+        stock = {x.batch_id: x for x in
+                 await s.scalars(select(OpeningStock).where(OpeningStock.sim_day == body.sim_day))}
+        first = SimNow(body.sim_day, 0).index
+        real = list(await s.scalars(select(ShelfSale).where(ShelfSale.at_hour >= first, ShelfSale.at_hour < first + 24)))
+        other = list(await s.scalars(select(OfferSale).where(OfferSale.at_hour >= first,
+                                                              OfferSale.at_hour < first + 24)))
+    if not runs:
+        raise HTTPException(404, f"day {body.sim_day} has not been simulated")
+    if not body.actions:
+        raise HTTPException(422, "give at least one action")
+    if any((a.batch_id is None) == (a.category is None) for a in body.actions):
+        raise HTTPException(422, "each action names a batch_id or a category, not both")
+    if any(not 0 <= a.discount < 1 for a in body.actions):
+        raise HTTPException(422, "discount is a fraction from 0 up to, not including, 1")
+    if unknown := sorted({a.batch_id for a in body.actions if a.batch_id} - set(stock)):
+        raise HTTPException(404, f"not on sale on day {body.sim_day}: {', '.join(unknown)}")
+    plan: list[tuple[OpeningStock, A.ScenarioAction]] = []
+    for a in body.actions:
+        if a.batch_id:
+            plan.append((stock[a.batch_id], a))
+            continue
+        mine = sorted((b for b in stock.values() if b.category == a.category), key=lambda b: b.batch_id)
+        if not mine:
+            raise HTTPException(404, f"no {a.category} batch was on sale on day {body.sim_day}")
+        plan += [(b, a) for b in mine]
+    if len({b.batch_id for b, _ in plan}) < len(plan):
+        raise HTTPException(422, "a batch is named twice (directly or through its category)")
+    starts = {a.from_hour for _, a in plan if a.from_hour is not None}
+    if missing := sorted(starts - set(runs)):
+        raise HTTPException(422, f"from_hour was not simulated on day {body.sim_day}: {', '.join(map(str, missing))}")
+    recorded = {x.at_hour % 24 for x in real}
+    if any(sales and h not in recorded for h, sales in runs.items()
+           if (starts and h < max(starts)) or any(a.channel == "offer" for _, a in plan)):
+        raise HTTPException(409, f"day {body.sim_day} was simulated before sales per batch were recorded")
+    return A.ScenarioResponse(sim_day=body.sim_day, batches=[
+        _scenario_batch(b, a, body.sim_day, list(runs), [x for x in real if x.batch_id == b.batch_id],
+                        [x for x in other if x.batch_id == b.batch_id], body.real_offers)
+        for b, a in plan])
+
+
+def _scenario_batch(b: OpeningStock, a: A.ScenarioAction, day: int, hours: list[int], real: list[ShelfSale],
+                    other: list[OfferSale], real_offers: bool) -> A.ScenarioBatch:
+    price = round(b.list_price * (1 - a.discount), 2)
+    kept = other if real_offers else []
+    if a.channel == "shelf":
+        sold, revenue = _play(b, day, hours, a.from_hour, real, kept, shelf=lambda h: price)
+    else:
+        segment = channels.segment_of("", b.category)
+        start = a.from_hour if a.from_hour is not None else min(hours)
+        shelf_price = _real_shelf_prices(b, day, hours, real)
+
+        def offer(h: int, units: int) -> tuple[int, float]:
+            return min(units, channels.redemptions(
+                settings.sim_seed, proposal_id=f"what-if:{b.batch_id}", segment=segment, category=b.category,
+                list_price=b.list_price, price=price, day=day, hour=h, from_hour=start)), price
+
+        sold, revenue = _play(b, day, hours, a.from_hour, real, kept, shelf=shelf_price.__getitem__, offer=offer)
+    actual_sold = sum(x.units for x in real) + sum(x.units for x in other)
+    actual_revenue = round(sum(x.units * x.price for x in real) + sum(x.units * x.price for x in other), 2)
+    return A.ScenarioBatch(
+        batch_id=b.batch_id, sku=b.sku, category=b.category, list_price=b.list_price, price=price,
+        discount=a.discount, channel=a.channel, from_hour=a.from_hour, units_open=b.units,
+        simulated=_outcome(b, day, sold, revenue), actual=_outcome(b, day, actual_sold, actual_revenue))
+
+
+def _real_shelf_prices(b: OpeningStock, day: int, hours: list[int], real: list[ShelfSale]) -> dict[int, float]:
+    """The shelf price in each hour: the one paid in that hour, else the last one paid before it, else list price.
+    Labels are not kept by hour, so an hour without a shelf sale takes the last price paid (an approximation)."""
+    paid = {x.at_hour - SimNow(day, 0).index: x.price for x in real}
+    out, last = {}, b.list_price
+    for h in sorted(hours):
+        last = paid.get(h, last)
+        out[h] = last
+    return out
+
+
+def _outcome(b: OpeningStock, day: int, sold: int, revenue: float) -> A.ScenarioOutcome:
+    """Units left at close are wasted if they expire before the store opens again (as inventory closes a day)."""
+    left = b.units - sold
+    expires = b.expires_at_hour <= SimNow(day + 1, OPEN_HOUR).index
+    return A.ScenarioOutcome(units_sold=sold, revenue=revenue, units_left=left, units_wasted=left if expires else 0,
+                             units_carried=0 if expires else left)
+
+
 def _recovery(b: OpeningStock, day: int, hours: list[int], discount: float, from_hour: int | None,
               real: list[ShelfSale], other: list[OfferSale] = ()) -> float:
     """Revenue from every channel (D46). Offer and bulk-deal sales stay as they really were, in their hours (they
     sell first in an hour, if units are left); only the shelf price changes."""
-    price, units, earned = round(b.list_price * (1 - discount), 2), b.units, 0.0
+    return _play(b, day, hours, from_hour, real, other, shelf=lambda h: round(b.list_price * (1 - discount), 2))[1]
+
+
+def _play(b: OpeningStock, day: int, hours: list[int], from_hour: int | None, real: list[ShelfSale],
+          other: list[OfferSale], *, shelf, offer=None) -> tuple[int, float]:
+    """(units sold, revenue) of one batch over the simulated hours of a day, with the same shoppers.
+
+    Before `from_hour` the real sales stand. From it on, in each hour: the real offer and deal sales in `other` first,
+    then the new offer's redemptions (`offer(hour, units_left)`, if any), then shoppers at `shelf(hour)`.
+    """
+    units, earned = b.units, 0.0
     if from_hour is not None:
         cut = SimNow(day, from_hour).index
         before = [x for x in real if x.at_hour < cut] + [x for x in other if x.at_hour < cut]
@@ -341,10 +446,15 @@ def _recovery(b: OpeningStock, day: int, hours: list[int], discount: float, from
             n = min(units, x.units)
             units -= n
             earned += n * x.price
+        if offer is not None:
+            n, price = offer(h, units)
+            units -= n
+            earned += n * price
+        price = shelf(h)
         left = b.expires_at_hour - SimNow(day, h).index
         sold = min(units, rules.demand(
             settings.sim_seed, batch_id=b.batch_id, day=day, hour=h, sku=b.sku, category=b.category,
             list_price=b.list_price, price=price, hours_to_expiry=left))
         units -= sold
         earned += sold * price
-    return round(earned, 2)
+    return b.units - units, round(earned, 2)
