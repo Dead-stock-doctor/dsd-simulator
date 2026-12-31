@@ -3,6 +3,14 @@
 
 Part of Dead Stock Doctor: the whole system, its docs and how to run it are in [dead-stock-doctor/dsd-platform](https://github.com/dead-stock-doctor/dsd-platform).
 
+**In short:**
+
+- The simulated store: the clock, the shoppers and their purchases.
+- Runs a day hour by hour (seeded, reproducible), with weather, events and paydays as demand drivers.
+- Shoppers react to shelf prices and offers; every sale is published as `sale.completed`.
+- Closes the day at 22:00 with `day.closed`, which starts learning's nightly job.
+- All results in the project come from this simulation, not a real shop.
+
 - **Owner:** Dev Tank (A), team `@dead-stock-doctor/team-data`
 - **Port:** 8004
 - **Image:** `ghcr.io/dead-stock-doctor/dsd-simulator:<git sha>` (and `:main`)
