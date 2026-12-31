@@ -1,3 +1,43 @@
+<!-- repo-header -->
+# dsd-simulator
+
+Part of Dead Stock Doctor: the whole system, its docs and how to run it are in [dead-stock-doctor/dsd-platform](https://github.com/dead-stock-doctor/dsd-platform).
+
+- **Owner:** Dev Tank (A), team `@dead-stock-doctor/team-data`
+- **Port:** 8004
+- **Image:** `ghcr.io/dead-stock-doctor/dsd-simulator:<git sha>` (and `:main`)
+
+## Endpoints
+
+- `GET /day/{day}/context`
+- `POST /day/{day}/hour/{hour}`
+- `GET /health`
+- `GET /labels`
+- `POST /labels`
+- `GET /loyalty/segments`
+- `GET /partners`
+- `POST /replay`
+- `POST /scenario`
+
+## Run
+
+```sh
+docker build -t dsd-simulator . && docker run --env-file .env -p 8004:8004 dsd-simulator
+# or the whole system: see dsd-platform (make clone-all && make up)
+```
+
+## Test
+
+```sh
+uv sync
+uv run ruff check .
+uv run pytest -q
+```
+
+The database tests need Postgres with pgvector: set `DATABASE_URL` and `TEST_DATABASE_URL` to `postgresql+asyncpg://dsd:dsd@localhost:5432/dsd` (CI starts `pgvector/pgvector:pg16`); without them they skip or use SQLite.
+
+<!-- /repo-header -->
+
 # simulator
 
 The clock, the shoppers, the shelf labels and replay.
